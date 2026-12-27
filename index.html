@@ -1290,7 +1290,7 @@
                     <h2 id="section-title" class="text-xl font-black text-stone-900">جميع المنتجات المختارة</h2>
                     <p id="section-subtitle" class="text-xs text-stone-500 mt-0.5">تسوقي أحدث منتجات العناية والمكياج</p>
                 </div>
-                <div class="text-xs font-bold text-blue-800 bg-blue-50 px-2.5 py-1 rounded-lg border border-blue-200 min-w-[64px] text-center">
+                <div style="display:none">
                     <span id="products-count">…</span> منتج
                 </div>
             </div>
@@ -1549,7 +1549,13 @@
                     </div>
  
                     <div class="bg-white rounded-2xl border border-stone-200 shadow-sm overflow-hidden">
-                        <div class="p-4 border-b border-stone-100 font-black text-stone-900">المنتجات المسجلة</div>
+                        <div class="p-4 border-b border-stone-100">
+                            <div class="font-black text-stone-900 mb-2">المنتجات المسجلة</div>
+                            <div class="flex items-center gap-2">
+                                <input type="search" id="admin-product-search" oninput="renderAdminTables()" placeholder="ابحثي عن منتج..." class="flex-1 min-w-0 px-3.5 py-2 bg-stone-50 border border-stone-200 rounded-xl text-sm">
+                                <span class="shrink-0 text-xs font-bold text-blue-800 bg-blue-50 px-2.5 py-2 rounded-xl border border-blue-200"><span id="admin-products-count">…</span> منتج</span>
+                            </div>
+                        </div>
                         <div class="overflow-x-auto">
                             <table class="w-full text-right border-collapse">
                                 <thead class="bg-stone-50 text-stone-600 text-xs font-bold border-b border-stone-200">
@@ -2227,7 +2233,7 @@
             if (!sentinelObserver) {
                 sentinelObserver = new IntersectionObserver((entries) => {
                     if (entries.some((en) => en.isIntersecting)) loadMoreProducts();
-                }, { rootMargin: '1600px 0px 1600px 0px', threshold: 0 });
+                }, { rootMargin: '100000px 0px 200px 0px', threshold: 0 });
             }
             sentinelObserver.unobserve(s);   // إعادة المراقبة تعيد فحص الموقع الحالي
             sentinelObserver.observe(s);
@@ -2265,28 +2271,6 @@
             moreBusy = false;
         }
 
-        // ابدأ جلب الدفعة التالية من أول حركة نزول، قبل أن يصل الزبون إلى نهاية المنتجات.
-        // هذا مهم خصوصاً عندما يكون المخزون المحلي يحتوي منتجاً واحداً فقط.
-        let previousProductsScrollY = window.scrollY;
-        let productsScrollPrefetchBusy = false;
-        window.addEventListener('scroll', () => {
-            const currentY = window.scrollY;
-            const movingDown = currentY > previousProductsScrollY;
-            previousProductsScrollY = currentY;
-            if (!movingDown || productsScrollPrefetchBusy || loading) return;
-            const sentinel = $('products-sentinel');
-            if (!sentinel) return;
-            const distance = sentinel.getBoundingClientRect().top;
-            if (distance > window.innerHeight * 5) return;
-            // لا نطلب صفحة بعيدة إذا كانت لدينا منتجات كافية معروضة بعد.
-            if (visibleCount >= lastFiltered.length && db && fb && !allLoaded) {
-                productsScrollPrefetchBusy = true;
-                Promise.resolve(loadMoreProducts()).finally(() => {
-                    productsScrollPrefetchBusy = false;
-                });
-            }
-        }, { passive: true });
- 
         /* ================= البحث والتنقل ================= */
         let searchTimer;
         function handleSearch(val) {
@@ -2798,7 +2782,10 @@
         // جداول الإدارة تنرسم فقط وقت تكون اللوحة مفتوحة (قبل كانت تنرسم مع كل ضغطة/بحث)
         function renderAdminTables() {
             if (!adminOpen) return;
-            $('admin-products-table').innerHTML = products.map((p) => {
+            $('admin-products-count').textContent = allLoaded ? products.length : '…';
+            const aq = norm($('admin-product-search').value.trim());
+            const list = aq ? products.filter((p) => (searchIndex.get(p.id) || '').includes(aq)) : products;
+            $('admin-products-table').innerHTML = list.map((p) => {
                 const st = getStock(p);
                 const stClass = st !== null && st <= 5 ? 'text-red-600 font-bold' : 'text-stone-400';
                 return `
@@ -3755,8 +3742,7 @@
         let allPromise = null;
         const cleanDocs = (snap) => snap.docs.filter((d) => !d.id.startsWith('__')).map((d) => ({ id: d.id, ...d.data() }));
         async function readDocs(q) {
-            try { return await withTimeout(fb.getDocsFromServer(q), 12000); }
-            catch (e) { if (e && e.code === 'failed-precondition') throw e; return await withTimeout(fb.getDocs(q), 12000); }
+            return await withTimeout(fb.getDocsFromServer(q), 12000);
         }
         function mergeProducts(list) {
             const m = new Map(products.map((p) => [p.id, p]));
@@ -3767,9 +3753,10 @@
         }
         async function fetchProductsPage(cat, first) {
             if (!db || !fb || allLoaded) return;
-            const st = remote[cat] || (remote[cat] = { cursor: null, done: false, busy: false, ordered: true });
-            if (st.busy || st.done) return;
+            const st = remote[cat] || (remote[cat] = { cursor: null, done: false, busy: false, ordered: false });   // بدون orderBy حتى لا تختفي المنتجات اللي ما بيها createdAt
+            if (st.busy || st.done || st.wait) return;
             st.busy = true;
+            const isFirst = !st.cursor;
             // لا نظهر هياكل تحميل عند التمرير؛ نضيف المنتجات فور وصولها.
             const n = 8;
             const build = (ordered) => {
@@ -3786,19 +3773,31 @@
                 catch (e) { if (!st.ordered) throw e; st.ordered = false; snap = await readDocs(build(false)); }
                 if (snap.docs.length) st.cursor = snap.docs[snap.docs.length - 1];
                 if (snap.docs.length < n) st.done = true;
-                if (first && cat === 'الكل') { products = []; resetOrder(); }   // أول دفعة حقيقية تستبدل الكاش القديم
+                if (isFirst && cat === 'الكل') {   // أول دفعة حقيقية تستبدل الكاش القديم
+                    products = []; resetOrder();
+                    // نصفّر مؤشرات الأصناف حتى تنقرأ منتجاتها من جديد وما يضيع منها شي
+                    Object.keys(remote).forEach((k) => { if (k !== 'الكل') delete remote[k]; });
+                }
+                st.fails = 0;
                 const pageProducts = cleanDocs(snap);
                 mergeProducts(pageProducts);
                 // عند جلب صفحة إضافية للتصنيف المفتوح، وسّع عدد المنتجات المعروضة
                 // حتى تظهر الدفعة الجديدة فور اكتمال جلبها ولا يعاد طلبها بلا نهاية.
-                if (!first && currentSelectedCategory === cat) {
+                if (!isFirst && currentSelectedCategory === cat) {
                     visibleCount += pageProducts.length;
                 }
             } catch (e) {
-                lastDbError = e; st.done = true;
+                lastDbError = e;
+                // فشل مؤقت (نت ضعيف): لا نعتبر المنتجات خلصت، ونعيد المحاولة بعد قليل
+                st.fails = (st.fails || 0) + 1;
+                st.wait = true;
+                setTimeout(() => {
+                    st.wait = false;
+                    if (remote[cat] === st) fetchProductsPage(cat);
+                }, Math.min(2000 * st.fails, 30000));
                 console.error('Products page failed:', e);
                 // إذا لم يصل أي منتج بعد، احتفظ بالمحتوى الاحتياطي بدلاً من ترك شبكة فارغة.
-                if (first && cat === 'الكل' && products.length === 0 && defaultProducts.length) {
+                if (isFirst && cat === 'الكل' && products.length === 0 && defaultProducts.length) {
                     products = [...defaultProducts];
                     rebuildIndex();
                 }
